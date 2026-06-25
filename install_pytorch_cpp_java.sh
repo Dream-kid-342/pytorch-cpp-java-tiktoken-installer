@@ -368,12 +368,12 @@ ask_pytorch_build() {
     while true; do
         read -rp "Choice [1-3]: " choice
         case "$choice" in
-            1) PYTORCH_BUILD="stable";  PYTORCH_VERSION="2.4.0"; break ;;
+            1) PYTORCH_BUILD="stable";  PYTORCH_VERSION="2.6.0"; break ;;
             2) PYTORCH_BUILD="nightly"; PYTORCH_VERSION="nightly"; break ;;
             3)
                 PYTORCH_BUILD="custom"
                 echo ""
-                echo "Enter PyTorch version (e.g. 2.4.0 / 2.1.0 / 1.13.1):"
+                echo "Enter PyTorch version (e.g. 2.6.0 / 2.4.0 / 2.1.0):"
                 read -rp "Version: " PYTORCH_VERSION
                 [[ -n "$PYTORCH_VERSION" ]] && break
                 warn "Version cannot be empty."
@@ -506,52 +506,45 @@ build_libtorch_url() {
     local base="https://download.pytorch.org/libtorch"
     local ver="${PYTORCH_VERSION}"
 
-    case "$OS_TYPE" in
-        linux)
-            case "$COMPUTE" in
-                cpu)
-                    if [[ "$PYTORCH_BUILD" == "nightly" ]]; then
-                        LIBTORCH_URL="${base}/nightly/cpu/libtorch-cxx11-abi-shared-with-deps-latest.zip"
-                    else
-                        LIBTORCH_URL="${base}/cpu/libtorch-cxx11-abi-shared-with-deps-${ver}%2Bcpu.zip"
-                    fi
-                    ;;
-                cu126)
-                    LIBTORCH_URL="${base}/cu126/libtorch-cxx11-abi-shared-with-deps-${ver}%2Bcu126.zip"
-                    ;;
-                cu130)
-                    LIBTORCH_URL="${base}/cu130/libtorch-cxx11-abi-shared-with-deps-${ver}%2Bcu130.zip"
-                    ;;
-                cu132)
-                    LIBTORCH_URL="${base}/cu132/libtorch-cxx11-abi-shared-with-deps-${ver}%2Bcu132.zip"
-                    ;;
-            esac
-            ;;
-        macos)
-            # macOS only ships CPU builds
-            if [[ "$PYTORCH_BUILD" == "nightly" ]]; then
-                LIBTORCH_URL="${base}/nightly/cpu/libtorch-macos-$(uname -m)-latest.zip"
-            else
+    if [[ "$PYTORCH_BUILD" == "nightly" ]]; then
+        # Nightly builds
+        case "$OS_TYPE" in
+            linux)
+                LIBTORCH_URL="${base}/nightly/${COMPUTE}/libtorch-cxx11-abi-shared-with-deps-latest.zip"
+                ;;
+            macos)
+                # macOS only has CPU
+                local mac_arch
+                mac_arch=$(uname -m)
+                LIBTORCH_URL="${base}/nightly/cpu/libtorch-macos-${mac_arch}-latest.zip"
+                ;;
+            windows)
+                LIBTORCH_URL="${base}/nightly/${COMPUTE}/libtorch-win-shared-with-deps-latest.zip"
+                ;;
+        esac
+    else
+        # Stable / Custom builds
+        case "$OS_TYPE" in
+            linux)
+                if [[ "$COMPUTE" == "cpu" ]]; then
+                    LIBTORCH_URL="${base}/cpu/libtorch-cxx11-abi-shared-with-deps-${ver}%2Bcpu.zip"
+                else
+                    LIBTORCH_URL="${base}/${COMPUTE}/libtorch-cxx11-abi-shared-with-deps-${ver}%2B${COMPUTE}.zip"
+                fi
+                ;;
+            macos)
+                # macOS only has CPU
                 LIBTORCH_URL="${base}/cpu/libtorch-macos-${ARCH}-${ver}.zip"
-            fi
-            ;;
-        windows)
-            case "$COMPUTE" in
-                cpu)
+                ;;
+            windows)
+                if [[ "$COMPUTE" == "cpu" ]]; then
                     LIBTORCH_URL="${base}/cpu/libtorch-win-shared-with-deps-${ver}%2Bcpu.zip"
-                    ;;
-                cu126)
-                    LIBTORCH_URL="${base}/cu126/libtorch-win-shared-with-deps-${ver}%2Bcu126.zip"
-                    ;;
-                cu130)
-                    LIBTORCH_URL="${base}/cu130/libtorch-win-shared-with-deps-${ver}%2Bcu130.zip"
-                    ;;
-                cu132)
-                    LIBTORCH_URL="${base}/cu132/libtorch-win-shared-with-deps-${ver}%2Bcu132.zip"
-                    ;;
-            esac
-            ;;
-    esac
+                else
+                    LIBTORCH_URL="${base}/${COMPUTE}/libtorch-win-shared-with-deps-${ver}%2B${COMPUTE}.zip"
+                fi
+                ;;
+        esac
+    fi
 
     LIBTORCH_ZIP="${INSTALL_DIR}/third_party/libtorch.zip"
 }
@@ -1061,23 +1054,25 @@ cmake .. \\
     -DCMAKE_POLICY_DEFAULT_CMP0148=OLD \\
     -Wno-dev
 
-cmake --build . --parallel "$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
+cmake --build . --parallel "\$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
 
 echo "===================="
 echo " Running"
 echo "===================="
 # Set library path so the OS can find libtorch at runtime
-LIBTORCH_LIB="$DIR/third_party/libtorch/lib"
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    export DYLD_LIBRARY_PATH="$LIBTORCH_LIB:${DYLD_LIBRARY_PATH:-}"
+LIBTORCH_LIB="\$DIR/third_party/libtorch/lib"
+if [[ "\$(uname -s)" == "Darwin" ]]; then
+    export DYLD_LIBRARY_PATH="\$LIBTORCH_LIB:\${DYLD_LIBRARY_PATH:-}"
+elif [[ "\$(uname -s)" == *"MINGW"* || "\$(uname -s)" == *"MSYS"* || "\$(uname -s)" == *"CYGWIN"* ]]; then
+    export PATH="\$LIBTORCH_LIB:\$PATH"
 else
-    export LD_LIBRARY_PATH="$LIBTORCH_LIB:${LD_LIBRARY_PATH:-}"
+    export LD_LIBRARY_PATH="\$LIBTORCH_LIB:\${LD_LIBRARY_PATH:-}"
 fi
 
 if [[ -f "./pytorch_test" ]]; then
     ./pytorch_test
-elif [[ -f "./Release/pytorch_test.exe" ]]; then
-    "./Release/pytorch_test.exe"
+elif [[ -f "./\${BUILD_MODE}/pytorch_test.exe" ]]; then
+    "./\${BUILD_MODE}/pytorch_test.exe"
 elif [[ -f "./pytorch_test.exe" ]]; then
     "./pytorch_test.exe"
 else
@@ -1112,6 +1107,16 @@ javac TorchJNI.java
 echo "===================="
 echo " Running"
 echo "===================="
+# Set library path so the JVM can find dependent libraries at runtime on Windows/Linux/macOS
+LIBTORCH_LIB="\$DIR/third_party/libtorch/lib"
+if [[ "\$(uname -s)" == "Darwin" ]]; then
+    export DYLD_LIBRARY_PATH="\$LIBTORCH_LIB:\${DYLD_LIBRARY_PATH:-}"
+elif [[ "\$(uname -s)" == *"MINGW"* || "\$(uname -s)" == *"MSYS"* || "\$(uname -s)" == *"CYGWIN"* ]]; then
+    export PATH="\$LIBTORCH_LIB:\$PATH"
+else
+    export LD_LIBRARY_PATH="\$LIBTORCH_LIB:\${LD_LIBRARY_PATH:-}"
+fi
+
 java -Djava.library.path="\$BUILD_DIR" TorchJNI
 echo "===================="
 RUNSH

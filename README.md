@@ -84,7 +84,7 @@ The installer asks six questions before downloading or writing anything:
 
 | # | Question | Options |
 |---|----------|---------|
-| 1 | **PyTorch build** | Stable (2.4.0), Nightly, Custom version |
+| 1 | **PyTorch build** | Stable (2.6.0), Nightly, Custom version |
 | 2 | **OS confirmation** | Confirm detected OS or abort |
 | 3 | **Development language** | C++ or Java JNI |
 | 4 | **Compute platform** | CPU, CUDA 12.6, CUDA 13.0, CUDA 13.2 |
@@ -290,5 +290,5 @@ The `Torch_DIR` is set automatically to `third_party/libtorch/share/cmake/Torch`
 ## Version
 
 Installer version: `1.0.0`
-Default stable PyTorch version: `2.4.0`
+Default stable PyTorch version: `2.6.0`
 Supported CUDA targets: `12.6`, `13.0`, `13.2`
