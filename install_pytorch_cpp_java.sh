@@ -620,18 +620,35 @@ install_tiktoken() {
     header "Installing cpp-tiktoken"
     local tk_dir="${INSTALL_DIR}/third_party/cpp-tiktoken"
     local tk_url="https://github.com/gh-markt/cpp-tiktoken.git"
+    local pcre2_dir="${tk_dir}/pcre2"
+    local pcre2_url="https://github.com/PCRE2Project/pcre2.git"
 
+    # ── Clone or update cpp-tiktoken ─────────────────────────────────────────
     if [[ -d "$tk_dir/.git" ]]; then
         info "cpp-tiktoken already cloned — pulling latest..."
         git -C "$tk_dir" pull || warn "git pull failed for cpp-tiktoken"
     else
+        info "Cloning cpp-tiktoken..."
         git clone "$tk_url" "$tk_dir" || die "git clone cpp-tiktoken failed."
     fi
 
+    # ── Clone or update pcre2 into cpp-tiktoken/pcre2 (flat, not nested) ────
+    if [[ -d "$pcre2_dir/.git" ]]; then
+        info "pcre2 already cloned — pulling latest..."
+        git -C "$pcre2_dir" pull || warn "git pull failed for pcre2"
+    else
+        info "Cloning pcre2 into cpp-tiktoken/pcre2..."
+        # Clone directly into the target dir so we get cpp-tiktoken/pcre2/*
+        # not cpp-tiktoken/pcre2/pcre2/*
+        git clone "$pcre2_url" "$pcre2_dir" || die "git clone pcre2 failed."
+    fi
+
     log_ok "cpp-tiktoken cloned"
+    log_ok "pcre2 cloned into $pcre2_dir"
     echo ""
     echo "Tokenizer enabled"
-    echo "Location: $tk_dir"
+    echo "  cpp-tiktoken : $tk_dir"
+    echo "  pcre2        : $pcre2_dir"
     echo ""
 }
 
@@ -650,72 +667,116 @@ create_dirs() {
 
 generate_cmakelists_cpp() {
     local cmake_file="${INSTALL_DIR}/CMakeLists.txt"
-    local tiktoken_block=""
 
+    # Build the tiktoken block conditionally
+    local TK_BLOCK=""
+    local TK_LINK=""
     if [[ $TIKTOKEN_ENABLED -eq 1 ]]; then
-        tiktoken_block=$(cat <<'TBLOCK'
-
-# ── cpp-tiktoken ──────────────────────────────────────────────────────────────
-set(TIKTOKEN_DIR "${CMAKE_SOURCE_DIR}/third_party/cpp-tiktoken")
-if(EXISTS "${TIKTOKEN_DIR}/CMakeLists.txt")
-    add_subdirectory(${TIKTOKEN_DIR} EXCLUDE_FROM_ALL)
-endif()
-include_directories("${TIKTOKEN_DIR}/include")
-TBLOCK
-)
+        TK_LINK="pcre2-8"   # tiktoken needs pcre2
     fi
 
-    local tiktoken_link=""
-    if [[ $TIKTOKEN_ENABLED -eq 1 ]]; then
-        tiktoken_link="tiktoken"
-    fi
-
-    cat > "$cmake_file" <<CMAKE
-cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
+    cat > "$cmake_file" <<'HEREDOC_END'
+cmake_minimum_required(VERSION 3.5 FATAL_ERROR)
 project(pytorch_cpp_project LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_BUILD_TYPE "${BUILD_MODE}" CACHE STRING "Build type" FORCE)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
+# ── Silence CMP0148 / policy warnings from LibTorch ──────────────────────────
+if(POLICY CMP0148)
+    cmake_policy(SET CMP0148 OLD)
+endif()
 
 # ── LibTorch ──────────────────────────────────────────────────────────────────
-set(Torch_DIR "\${CMAKE_SOURCE_DIR}/third_party/libtorch/share/cmake/Torch")
+set(Torch_DIR "${CMAKE_SOURCE_DIR}/third_party/libtorch/share/cmake/Torch")
 find_package(Torch REQUIRED)
 
-include_directories(
-    "\${CMAKE_SOURCE_DIR}/third_party/libtorch/include"
-    "\${CMAKE_SOURCE_DIR}/third_party/libtorch/include/torch/csrc/api/include"
-)
-${tiktoken_block}
+# LibTorch sets CMAKE_CXX_FLAGS — make sure our standard is not overridden
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TORCH_CXX_FLAGS}")
 
+include_directories(
+    "${CMAKE_SOURCE_DIR}/third_party/libtorch/include"
+    "${CMAKE_SOURCE_DIR}/third_party/libtorch/include/torch/csrc/api/include"
+)
+
+HEREDOC_END
+
+    # Append tiktoken section only when enabled (needs shell variable)
+    if [[ $TIKTOKEN_ENABLED -eq 1 ]]; then
+        cat >> "$cmake_file" <<'HEREDOC_TK'
+# ── pcre2 (required by cpp-tiktoken) ─────────────────────────────────────────
+set(PCRE2_DIR "${CMAKE_SOURCE_DIR}/third_party/cpp-tiktoken/pcre2")
+
+# Build only the 8-bit library; skip tests and tools
+set(PCRE2_BUILD_PCRE2_8    ON  CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2_16   OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2_32   OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_TESTS      OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_PCRE2GREP  OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS      OFF CACHE BOOL "" FORCE)
+
+add_subdirectory("${PCRE2_DIR}" "${CMAKE_BINARY_DIR}/pcre2" EXCLUDE_FROM_ALL)
+
+# ── cpp-tiktoken (header-only core + pcre2 for regex) ────────────────────────
+set(TIKTOKEN_DIR "${CMAKE_SOURCE_DIR}/third_party/cpp-tiktoken")
+
+include_directories(
+    "${TIKTOKEN_DIR}/include"
+    "${PCRE2_DIR}/src"
+    "${CMAKE_BINARY_DIR}/pcre2"      # generated pcre2.h lands here
+)
+
+HEREDOC_TK
+    fi
+
+    # Continue with the common tail
+    cat >> "$cmake_file" <<'HEREDOC_END2'
 # ── Executable ────────────────────────────────────────────────────────────────
 add_executable(pytorch_test main.cpp)
 
 target_link_libraries(pytorch_test
-    \${TORCH_LIBRARIES}
-    ${tiktoken_link}
+    ${TORCH_LIBRARIES}
+HEREDOC_END2
+
+    if [[ $TIKTOKEN_ENABLED -eq 1 ]]; then
+        echo "    pcre2-8" >> "$cmake_file"
+    fi
+
+    cat >> "$cmake_file" <<'HEREDOC_END3'
 )
 
 set_property(TARGET pytorch_test PROPERTY CXX_STANDARD 17)
 
-# ── MSVC DLL copy (Windows) ───────────────────────────────────────────────────
-if(MSVC)
-    file(GLOB TORCH_DLLS "\${TORCH_INSTALL_PREFIX}/lib/*.dll")
-    add_custom_command(TARGET pytorch_test
-        POST_BUILD
-        COMMAND \${CMAKE_COMMAND} -E copy_if_different
-            \${TORCH_DLLS}
-            \$<TARGET_FILE_DIR:pytorch_test>
+# ── Runtime library path hint (Linux / macOS) ─────────────────────────────────
+if(UNIX)
+    set_target_properties(pytorch_test PROPERTIES
+        BUILD_RPATH "${CMAKE_SOURCE_DIR}/third_party/libtorch/lib"
+        INSTALL_RPATH "${CMAKE_SOURCE_DIR}/third_party/libtorch/lib"
     )
 endif()
-CMAKE
+
+# ── MSVC: copy LibTorch DLLs next to the executable ──────────────────────────
+if(MSVC)
+    file(GLOB TORCH_DLLS "${TORCH_INSTALL_PREFIX}/lib/*.dll")
+    add_custom_command(TARGET pytorch_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${TORCH_DLLS}
+            $<TARGET_FILE_DIR:pytorch_test>
+    )
+endif()
+HEREDOC_END3
+
     ok "CMakeLists.txt generated"
 }
 
 generate_cmakelists_java() {
     local cmake_file="${INSTALL_DIR}/CMakeLists.txt"
     cat > "$cmake_file" <<CMAKE
-cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.5 FATAL_ERROR)
 project(pytorch_jni_project LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -995,12 +1056,24 @@ echo " Building"
 echo "===================="
 mkdir -p "\$BUILD_DIR"
 cd "\$BUILD_DIR"
-cmake .. -DCMAKE_BUILD_TYPE=${BUILD_MODE}
-cmake --build . --parallel "\$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
+cmake .. \\
+    -DCMAKE_BUILD_TYPE=${BUILD_MODE} \\
+    -DCMAKE_POLICY_DEFAULT_CMP0148=OLD \\
+    -Wno-dev
+
+cmake --build . --parallel "$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
 
 echo "===================="
 echo " Running"
 echo "===================="
+# Set library path so the OS can find libtorch at runtime
+LIBTORCH_LIB="$DIR/third_party/libtorch/lib"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    export DYLD_LIBRARY_PATH="$LIBTORCH_LIB:${DYLD_LIBRARY_PATH:-}"
+else
+    export LD_LIBRARY_PATH="$LIBTORCH_LIB:${LD_LIBRARY_PATH:-}"
+fi
+
 if [[ -f "./pytorch_test" ]]; then
     ./pytorch_test
 elif [[ -f "./Release/pytorch_test.exe" ]]; then
